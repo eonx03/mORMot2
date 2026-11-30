@@ -638,6 +638,7 @@ type
     // nested TOrm pre-allocated instances
     // - is '' if there is no nested TOrm
     SelectAllJoined: RawUtf8;
+    SelectAllJoinedByUUID: RawUtf8;
     /// the updated simple fields exposed as 'COL1=?,COL2=?'
     // - excluding ID (but including TCreateTime fields - as used in
     // TOrmVirtualTableExternal.Update method)

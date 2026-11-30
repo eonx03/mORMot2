@@ -2201,6 +2201,7 @@ type
     // - warning: if you call Update() after it, only the main object will be
     // updated, not the nested TOrm properties
     constructor CreateJoined(const aClient: IRestOrm; aID: TID);
+    constructor CreateJoinedByUUID(const aClient: IRestOrm; aID: TID);
     /// this constructor initializes the object, and prepares itself to loop
     // nested TOrm properties, through a JOINed statement and a WHERE clause
     // - by default, CreateAndFillPrepare() will return only the one-to-one
@@ -2215,7 +2216,14 @@ type
     // - Free/Destroy will release these instances
     // - warning: if you call Update() after it, only the main object will be
     // updated, not the nested TOrm properties
+    constructor CreateAndFillPrepareJoinedInternal(const aClient: IRestOrm;
+      const aBaseSql, aFormatSQLJoin: RawUtf8;
+      const aParamsSQLJoin, aBoundsSQLJoin: array of const);
+
     constructor CreateAndFillPrepareJoined(const aClient: IRestOrm;
+      const aFormatSQLJoin: RawUtf8; const aParamsSQLJoin, aBoundsSQLJoin: array of const);
+
+    constructor CreateAndFillPrepareJoinedByUUID(const aClient: IRestOrm;
       const aFormatSQLJoin: RawUtf8; const aParamsSQLJoin, aBoundsSQLJoin: array of const);
     /// this constructor initializes the object including all TOrmMany properties,
     // and prepares itself to loop through a JOINed statement
@@ -7750,8 +7758,9 @@ begin
   FillPrepare(aTable);
 end;
 
-constructor TOrm.CreateAndFillPrepareJoined(const aClient: IRestOrm;
-  const aFormatSQLJoin: RawUtf8; const aParamsSQLJoin, aBoundsSQLJoin: array of const);
+constructor TOrm.CreateAndFillPrepareJoinedInternal(const aClient: IRestOrm;
+  const aBaseSql, aFormatSQLJoin: RawUtf8;
+  const aParamsSQLJoin, aBoundsSQLJoin: array of const);
 var
   i: PtrInt;
   n: integer;
@@ -7764,7 +7773,7 @@ begin
   props := aClient.Model.Props[POrmClass(self)^];
   if props.props.JoinedFields = nil then
     EModelException.RaiseUtf8('No nested TOrm to JOIN in %', [self]);
-  sql := props.Sql.SelectAllJoined;
+  sql := aBaseSql;
   if aFormatSQLJoin <> '' then
     sql := sql + FormatSql(SqlFromWhere(aFormatSQLJoin), aParamsSQLJoin, aBoundsSQLJoin);
   T := aClient.ExecuteList(props.props.JoinedFieldsTable, sql);
@@ -7776,7 +7785,7 @@ begin
   fFill.fTable.OwnerMustFree := true;
   n := 0;
   with props.props do
-  begin // follow sql.SelectAllJoined columns
+  begin // follow joined SELECT columns
     fFill.AddMapSimpleFields(self, SimpleFields, n);
     for i := 1 to length(JoinedFieldsTable) - 1 do
     begin
@@ -7789,9 +7798,35 @@ begin
   fFill.fFillCurrentRow := 1; // point to first data row (0 is field names)
 end;
 
+constructor TOrm.CreateAndFillPrepareJoined(const aClient: IRestOrm;
+  const aFormatSQLJoin: RawUtf8; const aParamsSQLJoin, aBoundsSQLJoin: array of const);
+var
+  props: TOrmModelProperties;
+begin
+  props := aClient.Model.Props[POrmClass(self)^];
+  CreateAndFillPrepareJoinedInternal(aClient, props.Sql.SelectAllJoined,
+    aFormatSQLJoin, aParamsSQLJoin, aBoundsSQLJoin);
+end;
+
+constructor TOrm.CreateAndFillPrepareJoinedByUUID(const aClient: IRestOrm;
+  const aFormatSQLJoin: RawUtf8; const aParamsSQLJoin, aBoundsSQLJoin: array of const);
+var
+  props: TOrmModelProperties;
+begin
+  props := aClient.Model.Props[POrmClass(self)^];
+  CreateAndFillPrepareJoinedInternal(aClient, props.Sql.SelectAllJoinedByUUID,
+    aFormatSQLJoin, aParamsSQLJoin, aBoundsSQLJoin);
+end;
+
 constructor TOrm.CreateJoined(const aClient: IRestOrm; aID: TID);
 begin
   CreateAndFillPrepareJoined(aClient, '%.RowID=?', [Orm.SqlTableName], [aID]);
+  FillOne;
+end;
+
+constructor TOrm.CreateJoinedByUUID(const aClient: IRestOrm; aID: TID);
+begin
+  CreateAndFillPrepareJoinedByUUID(aClient, '%.RowID=?', [Orm.SqlTableName], [aID]);
   FillOne;
 end;
 
@@ -9530,14 +9565,13 @@ end;
 
 procedure TOrmModel.SetTableProps(aIndex: integer);
 var
-  j, f: PtrInt;
+  f: PtrInt;
   t: TOrmFieldType;
   Kind: TOrmVirtualKind;
   Table, TableID: TOrmClass;
   aTableName, aFieldName: RawUtf8;
   Props: TOrmModelProperties;
   fields: TOrmPropInfoList;
-  W: TJsonWriter;
 
   procedure RegisterTableForRecordReference(aFieldType: TOrmPropInfo;
     aFieldTable: TClass);
@@ -9562,7 +9596,52 @@ var
         CascadeDelete := TOrmPropInfoRttiRecordReference(aFieldType).CascadeDelete;
     end;
   end;
-
+  function MakeSelectAllJoinedSQLstatement(aKeyFieldName: RawUtf8): RawUtf8;
+  var
+    W: TJsonWriter;
+    j, f: PtrInt;
+  begin
+    W := TJsonWriter.CreateOwnedStream(1024);
+    try
+      W.AddShorter('SELECT ');
+      // JoinedFieldsTable[0] is the class itself
+      with Props.Props do
+      begin
+        W.Add('%.RowID as `%.RowID`,', [SqlTableName, SqlTableName]);
+        for f := 0 to length(SimpleFields) - 1 do
+          if SimpleFields[f].OrmFieldType <> oftID then
+            W.Add('%.% as `%.%`,', [SqlTableName, SimpleFields[f].Name,
+              SqlTableName, SimpleFields[f].Name]);
+      end;
+      // add JoinedFieldsTable[1..] fields
+      for j := 1 to high(Props.Props.JoinedFieldsTable) do
+      begin
+        aFieldName := Props.Props.JoinedFields[j - 1].Name;
+        W.Add('%.RowID as `%.RowID`,', [aFieldName, aFieldName]);
+        with Props.Props.JoinedFieldsTable[j].OrmProps do
+          for f := 0 to High(SimpleFields) do
+            if SimpleFields[f].OrmFieldType <> oftID then
+              W.Add('%.% as `%.%`,', [aFieldName, SimpleFields[f].Name,
+                aFieldName, SimpleFields[f].Name]);
+      end;
+      W.CancelLastComma;
+      // add LEFT JOIN clause
+      W.AddStrings([' FROM ', aTableName]);
+      for j := 1 to high(Props.Props.JoinedFieldsTable) do
+      begin
+        aFieldName := Props.Props.JoinedFields[j - 1].Name;
+        with Props.Props.JoinedFieldsTable[j].OrmProps do
+        begin
+  //        W.Add(' LEFT JOIN % AS % ON %.%=%.RowID',
+          W.Add(' LEFT JOIN % AS % ON %.%=%.%',
+          [SqlTableName, aFieldName, aTableName, aFieldName, aFieldName, aKeyFieldName]);
+        end;
+      end;
+      W.SetText(Result);
+    finally
+      W.Free;
+    end;
+  end;
 begin
   if (cardinal(aIndex) > cardinal(fTablesMax)) or
      (fTableProps[aIndex] <> nil) then
@@ -9615,43 +9694,8 @@ begin
     end;
   if Props.Props.JoinedFieldsTable <> nil then
   begin
-    W := TJsonWriter.CreateOwnedStream(1024);
-    try
-      W.AddShorter('SELECT ');
-      // JoinedFieldsTable[0] is the class itself
-      with Props.Props do
-      begin
-        W.Add('%.RowID as `%.RowID`,', [SqlTableName, SqlTableName]);
-        for f := 0 to length(SimpleFields) - 1 do
-          if SimpleFields[f].OrmFieldType <> oftID then
-            W.Add('%.% as `%.%`,', [SqlTableName, SimpleFields[f].Name,
-              SqlTableName, SimpleFields[f].Name]);
-      end;
-      // add JoinedFieldsTable[1..] fields
-      for j := 1 to high(Props.Props.JoinedFieldsTable) do
-      begin
-        aFieldName := Props.Props.JoinedFields[j - 1].Name;
-        W.Add('%.RowID as `%.RowID`,', [aFieldName, aFieldName]);
-        with Props.Props.JoinedFieldsTable[j].OrmProps do
-          for f := 0 to High(SimpleFields) do
-            if SimpleFields[f].OrmFieldType <> oftID then
-              W.Add('%.% as `%.%`,', [aFieldName, SimpleFields[f].Name,
-                aFieldName, SimpleFields[f].Name]);
-      end;
-      W.CancelLastComma;
-      // add LEFT JOIN clause
-      W.AddStrings([' FROM ', aTableName]);
-      for j := 1 to high(Props.Props.JoinedFieldsTable) do
-      begin
-        aFieldName := Props.Props.JoinedFields[j - 1].Name;
-        with Props.Props.JoinedFieldsTable[j].OrmProps do
-          W.Add(' LEFT JOIN % AS % ON %.%=%.RowID',
-            [SqlTableName, aFieldName, aTableName, aFieldName, aFieldName]);
-      end;
-      W.SetText(Props.Sql.SelectAllJoined);
-    finally
-      W.Free;
-    end;
+    Props.Sql.SelectAllJoined := MakeSelectAllJoinedSQLstatement('RowID');
+    Props.Sql.SelectAllJoinedByUUID := MakeSelectAllJoinedSQLstatement('UUID');
   end;
 end;
 
