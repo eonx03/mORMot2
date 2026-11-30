@@ -2702,7 +2702,7 @@ begin
 end;
 
 function TDDDAdministratedDaemon.DatabaseExecute(const DatabaseName,SQL: RawUTF8): TServiceCustomAnswer;
-var rest: TSQLRest;
+var //rest: TSQLRest;
     name,value: RawUTF8;
     doc: TDocVariantData;
     valid: Boolean;
@@ -2828,7 +2828,7 @@ begin
     end;
     end;
   end;
-  rest := PublishedORM(DatabaseName);
+//  rest := PublishedORM(DatabaseName);
 // TODO: This line still needs to be converted from version 1.18
 //  if rest<>nil then
 //    rest.AdministrationExecute(DatabaseName,SQL,result);
